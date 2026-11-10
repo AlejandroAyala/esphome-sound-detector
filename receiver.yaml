@@ -1,0 +1,213 @@
+# =============================================================================
+#  RECEIVER — generic ESP32 in the studio.
+#  Receives the intercom state over ESP-NOW (no WiFi, no Home Assistant)
+#  and drives an active buzzer / vibration motor + LED.
+#
+#  LED patterns:
+#    solid on         → link OK, waiting
+#    slow blink       → NO LINK (no heartbeats from the transmitter)
+#    250 ms on/off    → intercom! (with the buzzer, 15 s or until the button)
+# =============================================================================
+
+substitutions:
+  name: intercom-studio
+  transmitter: intercom-kitchen  # = `name` of the ATOM Echo (atom-echo.yaml)
+  # FIXED WiFi channel configured on the router (2.4 GHz). See README.
+  wifi_channel: "6"
+  # If the transmitter goes silent, scan channels 1..13 to find it again
+  # (in case the router changed channel). "false" = stay on wifi_channel.
+  scan_channels: "true"
+  pin_buzzer: GPIO25             # through a transistor (NPN + diode for a motor)
+  pin_led: GPIO2                 # onboard LED on most DevKits
+  pin_button: GPIO0              # the board's BOOT button (active low)
+  # The transmitter sends a packet every 3 s. 10 s ≈ 3 lost packets in a row.
+  link_timeout_ms: "10000"
+  # Time spent on each channel while scanning: > 2 heartbeats, to tolerate one loss.
+  channel_dwell_ms: "7000"
+
+esphome:
+  name: ${name}
+  min_version: 2026.10.0
+  on_boot:
+    # -100 = after every component (including espnow) is ready.
+    priority: -100
+    then:
+      # Go back to the last channel where the link DID work (saved in flash).
+      - lambda: id(current_channel) = id(saved_channel);
+      - espnow.set_channel: !lambda "return id(current_channel);"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+# No `wifi:`, `api:` or `ota:` on purpose: with WiFi connected the radio
+# would follow the router's channel and ESP-NOW would depend on it. Flashing
+# and logs go over USB.
+logger:
+  level: INFO
+
+# -----------------------------------------------------------------------------
+#  ESP-NOW + packet_transport
+# -----------------------------------------------------------------------------
+espnow:
+  id: esp_now
+  # Without WiFi the channel must be given explicitly.
+  channel: ${wifi_channel}
+
+packet_transport:
+  - platform: espnow
+    id: espnow_link
+    # The receiver publishes nothing; this only sets how often the
+    # transport's internal state is checked.
+    update_interval: 5s
+    providers:
+      - name: ${transmitter}
+        encryption:
+          key: !secret espnow_key
+
+globals:
+  - id: saved_channel           # last channel with a working link (persisted in flash)
+    type: int
+    restore_value: true
+    initial_value: ${wifi_channel}
+  - id: current_channel         # channel we are listening on right now
+    type: int
+    initial_value: ${wifi_channel}
+  - id: last_rx                 # millis() of the last received heartbeat
+    type: uint32_t
+    initial_value: "0"
+  - id: last_hop                # millis() of the last channel change
+    type: uint32_t
+    initial_value: "0"
+  - id: link_ok
+    type: bool
+    initial_value: "false"
+  - id: blink
+    type: bool
+    initial_value: "false"
+
+binary_sensor:
+  # Intercom state sent by the ATOM (remote_id = id on the transmitter).
+  - platform: packet_transport
+    id: intercom
+    provider: ${transmitter}
+    remote_id: intercom_detected
+    on_press:
+      - logger.log: "INTERCOM!"
+      - script.execute: ring_alarm
+
+  # Mute button.
+  - platform: gpio
+    id: mute_button
+    pin:
+      number: ${pin_button}
+      mode: INPUT_PULLUP
+      inverted: true
+      # GPIO0 is the BOOT button: a strapping pin, but made for this.
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on: 30ms        # debounce
+    on_press:
+      - if:
+          condition:
+            script.is_running: ring_alarm
+          then:
+            - logger.log: "Alarm muted"
+            - script.stop: ring_alarm
+            - output.turn_off: buzzer
+            - script.execute: led_status
+
+sensor:
+  # Heartbeat: the ATOM's uptime. We don't care about the value, only that
+  # it arrives. packet_transport publishes this sensor with EVERY valid
+  # packet (correct encryption + fresh rolling code), so on_value means
+  # "a packet arrived".
+  - platform: packet_transport
+    id: heartbeat
+    provider: ${transmitter}
+    remote_id: uptime_s
+    internal: true
+    on_value:
+      - lambda: |-
+          id(last_rx) = millis();
+          if (!id(link_ok)) {
+            id(link_ok) = true;
+            id(saved_channel) = id(current_channel);   // remember this channel
+            ESP_LOGI("link", "Link OK with %s on channel %d", "${transmitter}", id(current_channel));
+          }
+      - script.execute: led_status
+
+output:
+  - platform: gpio
+    id: buzzer
+    pin: ${pin_buzzer}
+  - platform: gpio
+    id: led
+    pin:
+      number: ${pin_led}
+      # GPIO2 is a "strapping pin" (selects the boot mode). As an output
+      # driving an LED it's harmless; just don't add an external pull-up/down.
+      ignore_strapping_warning: true
+
+script:
+  # Alarm pattern: 250 ms ON / 250 ms OFF for 15 s (30 cycles).
+  # mode: restart → if another alert arrives while ringing, restart the 15 s.
+  - id: ring_alarm
+    mode: restart
+    then:
+      - repeat:
+          count: 30
+          then:
+            - output.turn_on: buzzer
+            - output.turn_on: led
+            - delay: 250ms
+            - output.turn_off: buzzer
+            - output.turn_off: led
+            - delay: 250ms
+      - script.execute: led_status
+
+  # Idle LED: solid with a link, slow blink without one.
+  # Leaves the LED alone while the alarm runs (the alarm controls it).
+  - id: led_status
+    mode: queued
+    then:
+      - lambda: |-
+          if (id(ring_alarm).is_running()) return;
+          if (id(link_ok)) {
+            id(led).turn_on();
+          } else {
+            id(blink) = !id(blink);
+            if (id(blink)) id(led).turn_on(); else id(led).turn_off();
+          }
+
+interval:
+  - interval: 1s
+    then:
+      # 1) Was the link lost?
+      - lambda: |-
+          const uint32_t now = millis();
+          if (id(link_ok) && now - id(last_rx) > ${link_timeout_ms}) {
+            id(link_ok) = false;
+            id(last_hop) = now;
+            ESP_LOGW("link", "NO LINK: %u s without data from %s",
+                     (unsigned) ((now - id(last_rx)) / 1000), "${transmitter}");
+            // If the link dropped while the intercom was ON, the OFF never
+            // arrived. Force it OFF so the next ON triggers on_press again
+            // (on_press only reacts to changes).
+            id(intercom).publish_state(false);
+          }
+      # 2) No link: try the next channel every `channel_dwell_ms`.
+      - if:
+          condition:
+            lambda: |-
+              return ${scan_channels} && !id(link_ok) &&
+                     millis() - id(last_hop) > ${channel_dwell_ms};
+          then:
+            - lambda: |-
+                id(current_channel) = id(current_channel) % 13 + 1;   // round-robin 1..13
+                id(last_hop) = millis();
+                ESP_LOGI("link", "Searching for transmitter on channel %d...", id(current_channel));
+            - espnow.set_channel: !lambda "return id(current_channel);"
+      # 3) Refresh the LED (produces the slow blink when there is no link).
+      - script.execute: led_status

@@ -1,0 +1,278 @@
+# =============================================================================
+#  TRANSMITTER — M5Stack ATOM Echo in the kitchen, next to the intercom.
+#  Listens for the doorbell tone and alerts over 3 independent channels:
+#    a) Native API → Home Assistant
+#    b) ESP-NOW (encrypted packet_transport) → receiver in the studio
+#    c) ntfy (HTTP POST) → phone
+# =============================================================================
+
+substitutions:
+  name: intercom-kitchen         # Must match `transmitter:` in receiver.yaml!
+  friendly_name: Intercom Kitchen
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # NO name_add_mac_suffix: packet_transport identifies the transmitter by
+  # its name; with the MAC appended, the receiver would not recognize it.
+  min_version: 2026.10.0
+
+esp32:
+  board: m5stack-atom          # ESP32-PICO-D4, same as the official config
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+
+# The custom component lives in ./components/tone_detector
+external_components:
+  - source:
+      type: local
+      path: components
+
+logger:
+  # DEBUG shows the calibration logs (peak/tonality/rms/noise) for every
+  # "strong" block. Once calibrated, you can lower this to INFO.
+  level: DEBUG
+
+# -----------------------------------------------------------------------------
+#  Network
+# -----------------------------------------------------------------------------
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # 0s = NEVER reboot because of missing WiFi. Without this, if the router
+  # goes down the ESP would reboot every 15 min and stop listening meanwhile.
+  reboot_timeout: 0s
+  # No power saving: lower latency to HA and the radio is always ready for
+  # ESP-NOW. The ATOM is USB-powered, so consumption does not matter.
+  power_save_mode: none
+  # IMPORTANT: no `ap:` (fallback access point) is defined. In AP mode the
+  # radio would change channel and the ESP-NOW receiver would lose the link.
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # 0s = do not reboot if Home Assistant does not connect. The ESP-NOW and
+  # ntfy alerts must work even when HA is off.
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    # Encrypted with the same key as the API (empty block = inherit it).
+    # Recommended since 2026 instead of `password:`.
+    encryption: {}
+
+# -----------------------------------------------------------------------------
+#  Audio: SPM1423 PDM microphone (pins per ESPHome's official ATOM Echo
+#  config: esphome/wake-word-voice-assistants)
+# -----------------------------------------------------------------------------
+i2s_audio:
+  - id: i2s_audio_bus
+    # In PDM mode the microphone clock comes out of the WS/LRCLK pin → GPIO33.
+    i2s_lrclk_pin: GPIO33
+    # GPIO19 is the speaker's BCLK (NS4168). We don't use the speaker, but
+    # keep it declared like the official config does (shared bus).
+    i2s_bclk_pin: GPIO19
+
+microphone:
+  - platform: i2s_audio
+    id: echo_mic
+    i2s_din_pin: GPIO23
+    adc_type: external
+    pdm: true
+    sample_rate: 16000
+    # DC filter in the driver (we also subtract the mean of each block).
+    correct_dc_offset: true
+
+# -----------------------------------------------------------------------------
+#  Detector (custom component)
+# -----------------------------------------------------------------------------
+tone_detector:
+  id: detector
+  microphone:
+    microphone: echo_mic
+    # Digital gain (1..64). The algorithm uses ratios (tonality, RMS/noise),
+    # so gain barely matters; raise it if the logged RMS values are very low
+    # (< 0.0005). Careful: too much gain clips.
+    gain_factor: 4
+  min_frequency: 300Hz
+  max_frequency: 4000Hz
+  cooldown: 30s             # minimum time between alerts
+  hold_time: 5s             # how long the binary_sensor stays ON (see README)
+  learn_timeout: 120s       # if "Learn" is pressed and nothing rings, revert to the previous one
+
+  detected:
+    id: intercom_detected
+    name: "Intercom"
+    on_press:
+      - script.execute: update_led
+      - script.execute: ntfy_alert
+    on_release:
+      - script.execute: update_led
+
+  learned_frequency:
+    name: "Learned frequency"
+
+  learn:
+    id: learn_button
+    name: "Learn"
+
+  min_tonality:
+    name: "Minimum tonality"
+    initial_value: 0.35
+    mode: box
+  volume_factor:
+    name: "Volume factor over noise"
+    initial_value: 4
+    mode: box
+  frequency_tolerance:
+    name: "Frequency tolerance"
+    initial_value: 40
+    mode: box
+  hits_required:
+    name: "Hits required"
+    initial_value: 8
+    mode: box
+
+  on_mode_change:
+    - script.execute: update_led
+  on_learned:
+    - logger.log:
+        format: "Learned: %.1f Hz"
+        args: [frequency]
+
+# The ATOM's physical button (GPIO39, active low) → learning mode.
+binary_sensor:
+  - platform: gpio
+    id: physical_button
+    pin:
+      number: GPIO39
+      inverted: true
+    name: "Button"
+    disabled_by_default: true
+    internal: true
+    filters:
+      - delayed_on: 30ms     # debounce
+    on_press:
+      - tone_detector.start_learning: detector
+
+# Uptime: besides being useful in HA, it is the "heartbeat" the receiver uses
+# to know the ESP-NOW link is alive. It does not need frequent updates:
+# packet_transport resends its last value on EVERY update_interval, and the
+# receiver counts packet arrivals, not the value.
+sensor:
+  - platform: uptime
+    id: uptime_s
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: diagnostic
+
+# -----------------------------------------------------------------------------
+#  SK6812 LED (GPIO27): blue = learning, dim green = listening,
+#  red = detected.
+# -----------------------------------------------------------------------------
+light:
+  - platform: esp32_rmt_led_strip
+    id: led
+    name: "LED"
+    internal: true
+    pin: GPIO27
+    chipset: SK6812
+    num_leds: 1
+    channel_colors: GRB        # the SK6812 takes green-red-blue
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+script:
+  # Picks the color from the current state. Called on every relevant change.
+  - id: update_led
+    mode: queued
+    then:
+      - if:
+          condition:
+            binary_sensor.is_on: intercom_detected
+          then:
+            - light.turn_on: { id: led, red: 100%, green: 0%, blue: 0%, brightness: 100% }
+          else:
+            - if:
+                condition:
+                  tone_detector.is_learning: detector
+                then:
+                  - light.turn_on: { id: led, red: 0%, green: 0%, blue: 100%, brightness: 60% }
+                else:
+                  - light.turn_on: { id: led, red: 0%, green: 100%, blue: 0%, brightness: 8% }
+
+  # ntfy: POST to the URL in secrets.yaml.
+  #  - Runs in a script that starts with a `delay`: http_request is
+  #    SYNCHRONOUS (it blocks the loop until `timeout`). The delay yields the
+  #    loop briefly so packet_transport (ESP-NOW) and the API send the alert
+  #    FIRST; a dead internet connection never delays the other two channels.
+  #  - Only attempted while WiFi is connected (without WiFi it would fail
+  #    anyway, but only after waiting for the timeout).
+  - id: ntfy_alert
+    mode: single
+    then:
+      - delay: 300ms
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - http_request.post:
+                url: !secret ntfy_url
+                request_headers:
+                  Title: "Intercom"
+                  Priority: "urgent"
+                  Tags: "bell"
+                  # If your topic has access control, uncomment:
+                  # Authorization: !secret ntfy_auth
+                body: "Someone is ringing the intercom 🔔"
+                on_response:
+                  then:
+                    - logger.log:
+                        format: "ntfy: HTTP %d"
+                        args: [response->status_code]
+                on_error:
+                  then:
+                    - logger.log:
+                        level: WARN
+                        format: "ntfy: send failed (no internet?)"
+          else:
+            - logger.log:
+                level: WARN
+                format: "ntfy: no WiFi, not sending"
+
+http_request:
+  # Short so it doesn't block: with internet it completes in <1 s; without
+  # internet we lose at most ~2 s of audio (we are in cooldown anyway).
+  timeout: 2s
+  verify_ssl: true           # uses the ESP-IDF certificate bundle
+
+# -----------------------------------------------------------------------------
+#  ESP-NOW → receiver
+# -----------------------------------------------------------------------------
+# No `channel:`: with WiFi active, ESP-NOW must use the router's channel
+# (see README, "The WiFi channel issue").
+espnow:
+  id: esp_now
+
+packet_transport:
+  - platform: espnow
+    id: espnow_link
+    # Broadcast (FF:FF:FF:FF:FF:FF, the default): no need to know the
+    # receiver's MAC. A broadcast has no ACK or retries; we make up for it by
+    # resending periodically: every update_interval EVERYTHING is resent
+    # (intercom state + heartbeat). Since `hold_time` (5 s) is longer than
+    # update_interval (3 s), the ON state goes out at least twice: the
+    # immediate send on change + at least one periodic resend.
+    update_interval: 3s
+    # XXTEA encryption with a key derived (SHA-256) from this text. Same on
+    # both devices. Without the key, a neighbor can neither read nor forge.
+    encryption:
+      key: !secret espnow_key
+    # Anti-replay counter: a recorded "intercom ON" packet cannot be
+    # re-injected later (the receiver rejects old codes).
+    rolling_code_enable: true
+    binary_sensors:
+      - intercom_detected
+    sensors:
+      - uptime_s
